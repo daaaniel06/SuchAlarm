@@ -188,6 +188,29 @@ class BrowserExtractionTests(unittest.IsolatedAsyncioTestCase):
             data = await page.evaluate(EXTRACT, 'ebay')
             offer = parse_rows('ebay', data['rows'], dict(query='Resident Evil Requiem PS5'))[0]
             self.assertEqual((offer.seller, offer.condition, offer.shipping), ('truesior_8', 'Gebraucht', 619))
+            # Live layout of 20.12.2026: su-item-card with condition separated by "·", shipping/location in primary attributes, seller in secondary.
+            await page.set_content(
+                '<li class="su-item-card s-item-card"><div class="su-card-container"><div class="su-item-card__header">'
+                '<a class="su-link su-item-card__title" href="https://www.ebay.de/itm/267858979447"><span class="su-styled-text default clamped" role="heading" aria-level="3">Resident Evil 3 für Playstation 5</span></a>'
+                '<div class="su-item-card__subtitle"><span class="su-styled-text secondary small clamped">Sony PlayStation 5</span></div>'
+                '<div class="su-item-card__subtitle"><span class="su-styled-text secondary small clamped">Neu (Sonstige) · Privat</span></div>'
+                '</div><div class="su-item-card__price-container"><span class="su-styled-text primary bold medium su-item-card__price">EUR 14,00</span></div>'
+                '<div class="su-card-container__attributes">'
+                '<div class="su-card-container__attributes__primary"><span class="su-styled-text primary default">Sofort-Kaufen</span><span class="su-styled-text primary default">+EUR 8,18 Lieferung</span></div>'
+                '<div class="su-card-container__attributes__secondary"><div class="su-program-badge"><span class="su-styled-text">energizer666 100% positiv (673)</span></div></div>'
+                '</div></div></li>'
+            )
+            data = await page.evaluate(EXTRACT, 'ebay')
+            offer = parse_rows('ebay', data['rows'], dict(query='Resident Evil 3'))[0]
+            self.assertEqual((offer.seller, offer.condition, offer.shipping), ('energizer666', 'Neu (Sonstige)', 818))
+            await page.set_content(
+                '<li class="su-item-card"><a class="su-link su-item-card__title" href="https://www.ebay.de/itm/123456"><span role="heading">Resident Evil 3 PS5</span></a>'
+                '<span class="su-item-card__price">EUR 15,00</span>'
+                '<div class="su-card-container__attributes__primary"><span class="su-styled-text primary default">aus Italien</span></div></li>'
+            )
+            data = await page.evaluate(EXTRACT, 'ebay')
+            self.assertEqual(data['rows'][0]['location'], 'aus Italien')
+            self.assertEqual(parse_rows('ebay', data['rows'], dict(query='Resident Evil 3')), [])
             await page.set_content(
                 '<div data-testid="grid-item"><a href="https://www.vinted.de/items/12345" title="Resident Evil Requiem PS5">Resident Evil Requiem PS5</a><p data-testid="item-price">44,00 €</p><p>46,90 € inkl.</p><p data-testid="item-shipping-price">ab 2,49 €</p></div>'
             )

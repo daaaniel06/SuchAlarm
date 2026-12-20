@@ -1,10 +1,10 @@
 (source, limit) => {
   const configs = {
     ebay: {
-      cards: '.s-item, .s-card',
-      title: '.s-item__title, .s-card__title',
-      price: '.s-item__price, .s-card__price',
-      link: 'a.s-item__link, a.s-card__link, a[href*="/itm/"]',
+      cards: '.s-item, .s-card, .su-item-card',
+      title: '.s-item__title, .s-card__title, .su-item-card__title',
+      price: '.s-item__price, .s-card__price, .su-item-card__price',
+      link: 'a.s-item__link, a.s-card__link, a.su-item-card__title, a[href*="/itm/"]',
       seller: '.s-item__seller-info-text',
       condition: '.SECONDARY_INFO',
       shipping: '.s-item__shipping, .s-item__logisticsCost, .s-card__shipping',
@@ -72,21 +72,31 @@
     }
     return '';
   };
-  // New eBay cards: subtitles hold platform and "Gebraucht | Privat", the seller is the row with its rating.
+  // New eBay cards (.s-card / .su-item-card): subtitles hold platform and condition, the seller is the row with its rating.
   const ebayCondition = card =>
     text(card, c.condition) ||
     (
-      [...card.querySelectorAll('.s-card__subtitle')]
+      [...card.querySelectorAll('.s-card__subtitle, .su-item-card__subtitle')]
         .map(el => el.textContent.trim())
         .find(t => /^(?:neu|brandneu|gebraucht|generalüberholt|als ersatzteil|nicht funktionsfähig)\b/i.test(t)) || ''
-    ).split(' | ')[0];
+    ).split(/ \| | · /)[0];
   const ebaySeller = card =>
     text(card, c.seller) ||
     (
-      [...card.querySelectorAll('.s-card__attribute-row')]
+      [
+        ...card.querySelectorAll(
+          '.s-card__attribute-row, .su-card-container__attributes__secondary span.su-styled-text',
+        ),
+      ]
         .map(el => el.textContent.trim())
         .find(t => /\d+(?:,\d+)?\s*%\s*positiv/i.test(t)) || ''
     ).replace(/\s+\d+(?:,\d+)?\s*%\s*positiv.*$/i, '');
+  const ebayLocation = card =>
+    text(card, '.s-item__location, .s-item__itemLocation, .s-card__location, .s-card__itemLocation') ||
+    [...card.querySelectorAll('.su-card-container__attributes__primary span.su-styled-text')]
+      .map(el => el.textContent.trim())
+      .find(t => /^(?:aus|from|Artikelstandort\s*:)\s+/i.test(t)) ||
+    '';
   // Images are not loaded while reading, so lazy attributes and srcset carry the real address;
   // placeholders (data:, svg, gif) are skipped. From a srcset the smallest candidate of at least 300 px wins.
   const fromSet = set => {
@@ -198,7 +208,7 @@
     if (source === 'ebay') {
       shippingText = textWithout(
         card,
-        `${c.title}, ${c.price}, ${c.seller}, .s-card__subtitle, .clipped, .sr-only, .visually-hidden, [hidden], script, style`,
+        `${c.title}, ${c.price}, ${c.seller}, .s-card__subtitle, .su-item-card__subtitle, .clipped, .sr-only, .visually-hidden, [hidden], script, style`,
       ).slice(0, 2500);
     }
     return {
@@ -210,10 +220,7 @@
       owner: owner(card),
       condition: source === 'ebay' ? ebayCondition(card) : text(card, c.condition),
       shipping: shipping(card),
-      location:
-        source === 'ebay'
-          ? text(card, '.s-item__location, .s-item__itemLocation, .s-card__location, .s-card__itemLocation')
-          : '',
+      location: source === 'ebay' ? ebayLocation(card) : '',
       image: picture(card),
       text: card.textContent.slice(0, 2500),
       status,
