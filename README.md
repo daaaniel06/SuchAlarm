@@ -68,8 +68,7 @@ Details zu Preisgrenzen, Taktung und Mails: [docs/regeln.md](docs/regeln.md).
 | Bereich | Quelle | Abruf | Hinweis |
 | --- | --- | --- | --- |
 | Wohnungen | ImmoScout24 | App-Schnittstelle | bundesweit, auch Kreise |
-| Wohnungen | Kleinanzeigen | Browser | bundesweit, keine Kreise |
-| Wohnungen | Immowelt | direkt | öffentliche Ortsseite (ohne Detailseiten/Blättern) |
+| Wohnungen | Kleinanzeigen, Immowelt | Browser | bundesweit, keine Kreise |
 | Wohnungen | WG-Gesucht | direkt | nur Ortsnamen, keine PLZ |
 | Wohnungen | ohne-makler.net, immobilien.de | direkt | ohne Umkreis |
 | Wohnungen | NHW, bauverein | direkt | regionaler Bestand (Hessen, Darmstadt) |

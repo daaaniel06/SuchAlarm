@@ -14,7 +14,7 @@ from typing import ClassVar
 from unittest.mock import AsyncMock, patch
 
 from suchalarm import digest, migrations, status, store, worker
-from suchalarm.core import cadence, http
+from suchalarm.core import browser, cadence, http
 from suchalarm.core.browser import Unreadable
 from suchalarm.models import TEMPLATE_CHARS
 from suchalarm.wohnung import catalog, details, domain, outbox, pages, portals, sources, tables
@@ -309,7 +309,7 @@ class FilterTests(unittest.TestCase):
         cheap, dear = search(max_price=80000), search(max_price=150000)
         self.assertNotEqual(domain.query_text('immoscout24', cheap), domain.query_text('immoscout24', dear))
         self.assertNotEqual(domain.query_text('wg-gesucht', cheap), domain.query_text('wg-gesucht', dear))
-        self.assertEqual(domain.query_text('immowelt', cheap), domain.query_text('immowelt', dear))
+        self.assertNotEqual(domain.query_text('immowelt', cheap), domain.query_text('immowelt', dear))
         self.assertEqual(domain.query_text('nhw', cheap), domain.query_text('nhw', search(query='Wiesbaden')))
         no_wbs = search(filters={'min_area': 0, 'min_rooms': 1, 'exclusions': ['WBS']})
         self.assertNotEqual(domain.query_text('immoscout24', no_wbs), domain.query_text('immoscout24', search()))
@@ -580,117 +580,71 @@ class ParserTests(unittest.TestCase):
         with self.assertRaises(Unreadable):
             portals.immowelt_cards({'error': 'x'})
 
-    def test_immowelt_location_and_parse(self):
+    def test_immowelt_search_is_newest_first_within_the_limits(self):
         path = portals.immowelt_location(
             'https://www.immowelt.de/suche/mieten/wohnung/hessen/darmstadt-64283/ad08de2508', 'x'
         )
         self.assertEqual(path, '/suche/mieten/wohnung/hessen/darmstadt-64283/ad08de2508')
         with self.assertRaises(RuntimeError):
             portals.immowelt_location('https://www.immowelt.de/suche/darmstadt/wohnungen/mieten', 'x')
+        page, request = portals.immowelt_search(
+            path, profile(search(max_price=89950, filters={'min_area': 40.5, 'min_rooms': 2, 'exclusions': []}))
+        )
+        self.assertEqual(
+            page,
+            'https://www.immowelt.de/classified-search?distributionTypes=Rent&estateTypes=Apartment'
+            '&locations=AD08DE2508&priceMax=900&spaceMin=40&numberOfRoomsMin=2',
+        )
+        self.assertEqual(
+            request['criteria'],
+            {'distributionTypes': ['Rent'], 'estateTypes': ['Apartment'], 'location': {'placeIds': ['AD08DE2508']},
+             'priceMax': 900, 'spaceMin': 40, 'numberOfRoomsMin': 2},
+        )  # fmt: skip
+        self.assertEqual(request['paging'], {'page': 1, 'size': 100, 'order': 'DateDesc'})
+        page, request = portals.immowelt_search(
+            path, profile(search(filters={'min_area': 0, 'min_rooms': 0, 'exclusions': []}))
+        )
+        self.assertNotIn('spaceMin', page)
+        self.assertNotIn('numberOfRoomsMin', request['criteria'])
+        self.assertNotIn('projectTypes', request['criteria'])
+        page, request = portals.immowelt_search(
+            path, profile(search(filters={'exclusions': ['WBS', 'Tauschwohnung', 'Befristet', 'WG-Zimmer']}))
+        )
+        self.assertEqual(request['criteria']['certificateOfEligibilityNeeded'], 'No')
+        self.assertEqual(
+            request['criteria']['projectTypes'],
+            ['Investment', 'Life_Annuity', 'New_Build', 'Projected', 'Resale', 'Stock'],
+        )
+        self.assertIn('&certificateOfEligibilityNeeded=No&projectTypes=Investment%2CLife_Annuity%2C', page)
+        page, request = portals.immowelt_search(path, profile(search()), page=3)
+        self.assertTrue(page.endswith('&page=3'))  # its own address, so the page cache keeps the pages apart
+        self.assertEqual(request['paging']['page'], 3)
 
-        def compress_lz_base64(uncompressed):
-            alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/='
-            bits_per_char = 6
-            context_dictionary = {}
-            context_dictionary_to_create = set()
-            context_c = ''
-            context_wc = ''
-            context_w = ''
-            context_enlarge_in = 2
-            context_dict_size = 3
-            context_num_bits = 2
-            context_data = []
-            context_data_val = 0
-            context_data_position = 0
+    def test_immowelt_detail(self):
+        # The exposé sections of live pages (27.10.2026) as sources.IMMOWELT_EXPOSE reads them.
+        def page(name):
+            return (Path(__file__).parent / 'fixtures' / 'immowelt' / f'expose_{name}.html').read_text()
 
-            def write_bit(bit):
-                nonlocal context_data_val, context_data_position
-                context_data_val = (context_data_val << 1) | bit
-                if context_data_position == bits_per_char - 1:
-                    context_data_position = 0
-                    context_data.append(alphabet[context_data_val])
-                    context_data_val = 0
-                else:
-                    context_data_position += 1
-
-            def write_bits(value, count):
-                for _ in range(count):
-                    write_bit(value & 1)
-                    value >>= 1
-
-            def decrement_enlarge():
-                nonlocal context_enlarge_in, context_num_bits
-                context_enlarge_in -= 1
-                if context_enlarge_in == 0:
-                    context_enlarge_in = 1 << context_num_bits
-                    context_num_bits += 1
-
-            def emit_word(word):
-                if word in context_dictionary_to_create:
-                    code = ord(word[0])
-                    if code < 256:
-                        write_bits(0, context_num_bits)
-                        write_bits(code, 8)
-                    else:
-                        write_bits(1, context_num_bits)
-                        write_bits(code, 16)
-                    decrement_enlarge()
-                    context_dictionary_to_create.remove(word)
-                else:
-                    write_bits(context_dictionary[word], context_num_bits)
-                decrement_enlarge()
-
-            for ch in uncompressed:
-                context_c = ch
-                if context_c not in context_dictionary:
-                    context_dictionary[context_c] = context_dict_size
-                    context_dict_size += 1
-                    context_dictionary_to_create.add(context_c)
-                context_wc = context_w + context_c
-                if context_wc in context_dictionary:
-                    context_w = context_wc
-                else:
-                    emit_word(context_w)
-                    context_dictionary[context_wc] = context_dict_size
-                    context_dict_size += 1
-                    context_w = context_c
-            if context_w:
-                emit_word(context_w)
-            write_bits(2, context_num_bits)
-            while True:
-                context_data_val <<= 1
-                if context_data_position == bits_per_char - 1:
-                    context_data.append(alphabet[context_data_val])
-                    break
-                context_data_position += 1
-            res = ''.join(context_data)
-            return res + '=' * ((4 - len(res) % 4) % 4)
-
-        def page_with(serp_value):
-            fetcher = json.dumps({'data': {'classified-serp-init-data': serp_value}})
-            return f'<script>window["__UFRN_FETCHER__"] = JSON.parse({json.dumps(fetcher)});</script>'
-
-        offers = json.loads((Path(__file__).parent / 'fixtures' / 'immowelt' / 'list.json').read_text())
-        by_id = {f'id-{i}': offer for i, offer in enumerate(offers)}
-        payload = {'pageProps': {'totalCount': 42, 'classifieds': ['id-0', 'id-1', 'id-2'], 'classifiedsData': by_id}}
-        cards, total = portals.immowelt_parse(page_with(compress_lz_base64(json.dumps(payload))))
-        self.assertEqual((len(cards), total), (3, 42))
-        self.assertEqual(cards[0]['url'], 'https://www.immowelt.de/expose/11111111-2222-3333-4444-555555555555')
-        # Plain JSON string fallback is also accepted.
-        cards_plain, total_plain = portals.immowelt_parse(page_with(json.dumps(payload)))
-        self.assertEqual((len(cards_plain), total_plain), (3, 42))
-        # Empty place: classifiedsData holds enlargedClassifieds from nearby towns, which must be ignored.
-        empty = {
-            'pageProps': {'totalCount': 0, 'classifieds': [], 'enlargedClassifieds': ['id-0'], 'classifiedsData': by_id}
-        }
-        self.assertEqual(portals.immowelt_parse(page_with(compress_lz_base64(json.dumps(empty)))), ([], 0))
-        for bad in (
-            '<html>no script</html>',
-            '<script>window["__UFRN_FETCHER__"] = JSON.parse("bad");</script>',
-            page_with('!!!'),
-        ):
-            with self.subTest(bad=bad[:30]), self.assertRaises(Unreadable):
-                portals.immowelt_parse(bad)
+        detail = portals.immowelt_detail(page('warm'))
+        self.assertEqual(
+            (detail['rent'], detail['coldRent'], detail['area'], detail['rooms'], detail['availableFrom']),
+            (770, 540, 55, 2, '2026-12-01'),
+        )
+        self.assertIn('Übernahmekosten', detail['text'])
+        # Without a stated warm rent: cold rent + running costs, heating included in them.
+        self.assertEqual(portals.immowelt_detail(page('warm').replace('>Warmmiete<', '>Miete<'))['rent'], 770)
+        # Immowelt's "geschätzte Warmmiete" is no stated rent; the heating costs are unknown here.
+        estimated = portals.immowelt_detail(page('estimated'))
+        self.assertEqual((estimated['rent'], estimated['coldRent'], estimated['area']), (None, 750, 74))
+        heating = page('estimated').replace(
+            '<div class="css-14u1ckg">nicht in Nebenkosten enthalten</div></span>', '</span><div>95&nbsp;€</div>'
+        )
+        self.assertEqual(portals.immowelt_detail(heating)['rent'], 750 + 240 + 95)
+        # An all-in rent ("Monatliche Miete") is the warm rent; the card's values stay for the rest.
+        all_in = portals.immowelt_detail(page('all_in'))
+        self.assertEqual((all_in['rent'], all_in['coldRent'], all_in['area']), (859, None, 19))
+        with self.assertRaises(Unreadable):
+            portals.immowelt_detail('<div data-testid="cdp-hardfacts-keyfacts">1 Zimmer</div>')
 
     def test_ohne_makler_list_and_detail(self):
         # Layout of 31.10.2026 with made-up offers.
@@ -918,12 +872,8 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(detail['fromText'], ['rent', 'area', 'rooms'])
         self.assertIn('Felder aus dem Seitentext ergänzt', logs.output[0])
         # An estimated warm rent stays unknown: only a stated one counts, never Immowelt's guess.
-        estimated = '<p>geschätzte monatliche Warmmiete 1.106 €</p>'
-        self.assertIsNone(
-            sources.read_detail(
-                'immowelt', lambda _: {'rent': None, 'coldRent': 750, 'area': 74, 'traits': []}, estimated
-            )['rent']
-        )
+        estimated = fixture('immowelt', 'expose_estimated.html')
+        self.assertIsNone(sources.read_detail('immowelt', portals.immowelt_detail, estimated)['rent'])
         # A page the parser reads fully is left as it is.
         complete = sources.read_detail('immobilien-de', portals.id_detail, fixture('immobilien-de', 'detail.html'))
         self.assertNotIn('fromText', complete)
@@ -1178,6 +1128,7 @@ class PageTests(TempData):
         cadence.save_location('wg-gesucht', 'darmstadt', '["Darmstadt", 23]')
         cadence.save_location('ohne-makler', 'darmstadt', '/immobilien/wohnung-mieten/hessen/darmstadt/')
         cadence.save_location('immobilien-de', 'darmstadt', 'darmstadt')
+        cadence.save_location('immowelt', 'darmstadt', '/suche/mieten/wohnung/hessen/darmstadt-64283/ad08de2508')
 
         @asynccontextmanager
         async def browser_page(hosts):
@@ -1302,44 +1253,6 @@ class WgLookupTests(TempData):
         self.assertEqual(get_json.await_count, 1)
         self.assertEqual(self.visited, ['WG-Gesucht kennt den Ort „Xyzqwv“ nicht.'] * 2)
         self.assertEqual(sources.out_of_area(unknown, 'wg-gesucht'), 'Kennt diesen Ort nicht')
-
-
-class ImmoweltLookupTests(TempData):
-    def test_place_is_resolved_once_and_cached(self):
-        darmstadt = self.stored_search(query='Darmstadt', sources=['immowelt'])
-        resolved = 'https://www.immowelt.de/suche/mieten/wohnung/hessen/darmstadt-64283/ad08de2508'
-        visited = []
-
-        async def get_html(source, url, follow=False):
-            visited.append((source, url, follow))
-            return 'html'
-
-        with (
-            patch.object(sources.http, 'redirect_url', new=AsyncMock(return_value=resolved)) as redirect_url,
-            patch.object(sources.http, 'get_html', new=get_html),
-            patch.object(portals, 'immowelt_parse', return_value=([], 0)),
-        ):
-            asyncio.run(sources.cards('immowelt', darmstadt))
-            asyncio.run(sources.cards('immowelt', darmstadt))
-        self.assertEqual(redirect_url.await_count, 1)
-        self.assertEqual(
-            cadence.location('immowelt', 'darmstadt'), '/suche/mieten/wohnung/hessen/darmstadt-64283/ad08de2508'
-        )
-        self.assertEqual(visited, [('immowelt', resolved, True), ('immowelt', resolved, False)])
-
-    def test_unknown_place_caches_empty_and_rests_source(self):
-        unknown = self.stored_search(query='Darmstadt-Dieburg', sources=['immowelt'])
-        with patch.object(
-            sources.http,
-            'redirect_url',
-            new=AsyncMock(side_effect=sources.http.NotFound('Anbieter antwortet mit HTTP 410.')),
-        ) as redirect_url:
-            with self.assertRaisesRegex(RuntimeError, 'Immowelt kennt den Ort „Darmstadt-Dieburg“ nicht'):
-                asyncio.run(sources.cards('immowelt', unknown))
-            with self.assertRaisesRegex(RuntimeError, 'Immowelt kennt den Ort „Darmstadt-Dieburg“ nicht'):
-                asyncio.run(sources.cards('immowelt', unknown))
-        self.assertEqual(redirect_url.await_count, 1)
-        self.assertEqual(sources.out_of_area(unknown, 'immowelt'), 'Kennt diesen Ort nicht')
 
 
 class ListedPlaceTests(TempData):
@@ -2021,17 +1934,22 @@ class WorkerTests(TempData):
         with patch.object(flats.cadence, 'ready_at', return_value=0):
             self.assertIn(details.backfill_step()[-1], '78')
 
-    def test_stale_pending_detail_for_source_without_details_is_skipped(self):
+    def test_a_refused_immowelt_expose_skips_only_that_listing(self):
         url = 'https://www.immowelt.de/expose/abc'
         with store.db() as conn:
             conn.execute(
                 "INSERT INTO listing_details(url,source,state,created_at,requested) VALUES (?,'immowelt','pending',?,1)",
                 (url, time.time()),
             )
-        self.assertIsNone(asyncio.run(details.detail_step(now=time.time())))
+        blocked = AsyncMock(side_effect=browser.Blocked('Anbieter blockiert die Browser-Abfrage (HTTP 403).'))
+        now = time.time()
+        with patch.object(sources, '_browser_page', new=blocked):
+            self.assertEqual(asyncio.run(details.detail_step(now=now)), url)
+        self.assertEqual(cadence.ready_at('immowelt', now=now), now)  # Immowelt is not paused
         with store.db() as conn:
-            row = conn.execute('SELECT state, attempts FROM listing_details').fetchone()
-        self.assertEqual((row['state'], row['attempts']), ('pending', 0))
+            row = conn.execute('SELECT state, attempts, error FROM listing_details').fetchone()
+        self.assertEqual((row['state'], row['attempts']), ('pending', 1))
+        self.assertIn('HTTP 403', row['error'])
 
     def test_detail_pages_of_long_gone_listings_are_forgotten(self):
         flat_search = self.stored_search()
@@ -2780,19 +2698,19 @@ class DuplicateMailTests(ApiAndMailTests):
 
     def test_the_fitting_twin_is_mailed_while_the_first_one_is_still_unclear(self):
         flat_search = self.create(
-            sources=['immoscout24', 'wg-gesucht'], filters={'min_area': 40, 'min_rooms': 2, 'exclusions': ['WBS']}
+            sources=['immoscout24', 'immowelt'], filters={'min_area': 40, 'min_rooms': 2, 'exclusions': ['WBS']}
         )
         with store.db() as conn:
             store.put_setting(conn, 'recipients', json.dumps(['a@example.com']))
             store.put_setting(conn, 'mail_enabled:wohnung', '1')
         place = {'place': 'Heinrichstraße 12, 64283 Darmstadt'}
         pages.save_result(flat_search, 'immoscout24', [], 0, time.time())
-        pages.save_result(flat_search, 'wg-gesucht', [], 0, time.time())
+        pages.save_result(flat_search, 'immowelt', [], 0, time.time())
         first = self.card(1, **place)
         pages.save_result(flat_search, 'immoscout24', [first], 1, time.time())
-        twin = Listing.from_card('wg-gesucht', {'url': 'https://www.wg-gesucht.de/12345.html', 'title': 'Wohnung zur Miete',
-                                                'rent': 1100, 'area': 60, 'rooms': 2, **place})  # fmt: skip
-        pages.save_result(flat_search, 'wg-gesucht', [twin], 1, time.time() + 60)
+        twin = Listing.from_card('immowelt', {'url': 'https://www.immowelt.de/expose/x', 'title': 'Wohnung zur Miete',
+                                              'rent': 1100, 'area': 60, 'rooms': 2, **place})  # fmt: skip
+        pages.save_result(flat_search, 'immowelt', [twin], 1, time.time() + 60)
         with store.db() as conn:  # the twin's detail page is read first
             conn.execute("UPDATE listing_details SET state='done', body='{}' WHERE url=?", (twin.url,))
         outbox.queue_mails()

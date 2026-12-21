@@ -13,7 +13,7 @@ from suchalarm.preis import worker as products
 from suchalarm.preis.categories import CATEGORIES
 from suchalarm.preis.prices import Offer, eligible
 from suchalarm.wohnung import portals
-from suchalarm.wohnung.domain import TRAITS, place_query, profile
+from suchalarm.wohnung.domain import TRAITS, profile
 from suchalarm.wohnung.domain import query_text as flat_query
 from tests.helpers import AsyncTempDataTest, TempDataTest
 
@@ -115,7 +115,7 @@ class SharedResultTests(TempDataTest):
         requests = {
             'immoscout24': lambda p: portals.immoscout_url(p, '/de/hessen/darmstadt', (49.87, 8.65)),
             'kleinanzeigen-wohnung': lambda p: portals.kleinanzeigen_url(p, '4881'),
-            'immowelt': lambda p: portals.immowelt_place_url(place_query(p)),
+            'immowelt': lambda p: str(portals.immowelt_search('/classified-search?locations=AD08DE6345', p)),
             'wg-gesucht': lambda p: portals.wg_url(['darmstadt', 23], p),
             'ohne-makler': lambda p: portals.om_url('darmstadt', p),
         }

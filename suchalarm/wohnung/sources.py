@@ -1,8 +1,8 @@
 """Fetching flat portals: one shared, budgeted request per portal query, place lookups, detail pages.
 
-ImmoScout24 (app API), bauverein (JSON), NHW, WG-Gesucht, ohne-makler.net, immobilien.de and Immowelt (HTML)
-are fetched directly; Kleinanzeigen through the remote browser. Every request goes through the page budget of
-its site.
+ImmoScout24 (app API), bauverein (JSON), NHW, WG-Gesucht, ohne-makler.net and immobilien.de (HTML) are
+fetched directly; Kleinanzeigen and Immowelt through the remote browser. Every request goes through the
+page budget of its site.
 """
 
 import json
@@ -34,6 +34,7 @@ OSM_UA = 'Suchalarm/1.0 (private single-user apartment search)'
 POSTCODE_MIN_RADIUS = 2  # km around a postcode's centre on ImmoScout24
 BROWSER_HOSTS = {
     'kleinanzeigen-wohnung': {'www.kleinanzeigen.de', 'kleinanzeigen.de'},
+    'immowelt': {'www.immowelt.de', 'immowelt.de'},
 }
 KLEINANZEIGEN_CARDS = 'article[data-adid]'
 
@@ -56,7 +57,7 @@ PAGE_SIZES = {
     'immoscout24': portals.immoscout.PAGE_SIZE,
     'kleinanzeigen-wohnung': portals.kleinanzeigen.PAGE_SIZE,
     'wg-gesucht': portals.wg.PAGE_SIZE,
-    'immowelt': portals.immowelt.PAGE_SIZE,
+    'immowelt': portals.immowelt.IMMOWELT_PAGE_SIZE,
     'ohne-makler': portals.ohnemakler.PAGE_SIZE,
     'immobilien-de': portals.immobiliende.PAGE_SIZE,
 }
@@ -347,24 +348,61 @@ async def _kleinanzeigen(p, number=1):
     return portals.kleinanzeigen_parse(data['html']) if data['rows'] else [], portals.kleinanzeigen_total(data['text'])
 
 
-async def _immowelt_place(query):
-    """The path of Immowelt's SEO place page from its legacy address, or None if the place is unknown (404/410)."""
-    try:
-        final_url = await http.redirect_url('immowelt', portals.immowelt_place_url(query))
-    except http.NotFound:
-        return None  # no page for this place ("Darmstadt-Dieburg" answers 410)
-    return portals.immowelt_location(final_url, query)
+def _immowelt_list(request):
+    """A function expression for page.evaluate: the offers of REQUEST (portals.immowelt_search), asked for
+    from inside Immowelt's own result page, then their contents in batches of portals.IMMOWELT_BATCH. A
+    refusal reads as a blocked page; any other failed answer leaves 'total' empty, so the page counts as
+    unreadable."""
+    return f"""async () => {{
+  const page = {{ title: document.title, text: document.body ? document.body.innerText.slice(0, 20000) : '',
+                 rows: [], total: null }};
+  const read = async response => {{
+    if ({json.dumps(browser.REFUSAL_STATUSES)}.includes(response.status)) page.text = 'Zugriff verweigert\\n' + page.text;
+    return response.ok ? response.json() : null;
+  }};
+  const found = await read(await fetch('/serp-bff/search', {{
+    method: 'POST', headers: {{ 'content-type': 'application/json' }}, body: JSON.stringify({json.dumps(request)}) }}));
+  if (!found) return page;
+  const ids = found.classifieds.map(offer => offer.id);
+  for (let start = 0; start < ids.length; start += {portals.IMMOWELT_BATCH}) {{
+    const batch = ids.slice(start, start + {portals.IMMOWELT_BATCH});
+    const offers = await read(await fetch('/classifiedList/' + batch.join(','), {{ headers: {{ 'x-language': 'de' }} }}));
+    if (!offers) return page;
+    page.rows.push(...offers);
+  }}
+  page.total = found.totalCount;
+  return page;
+}}"""
 
 
 async def _immowelt(p, number=1):
-    """The place's public SEO page, fetched directly without DataDome (relevance order, up to 30 offers).
+    """The place's newest offers, already cut to the search's limits.
 
-    The path is found once through its old address, which redirects (301) to it; the list follows as a
-    further request of the same fetch."""
-    source = 'immowelt'
-    place, looked_up = await _resolve_place(source, p, lambda: _immowelt_place(place_query(p)))
-    html = await http.get_html(source, portals.IMMOWELT + place, follow=looked_up)
-    return portals.immowelt_parse(html)
+    The place's page is found once through its old address, which redirects to it; that visit then waits
+    for the next slot like any second page. The list is asked for from the search's own result page,
+    which keys the page cache."""
+    source, query = 'immowelt', place_query(p)
+    async with browser.browser_page(BROWSER_HOSTS[source]) as page:
+
+        async def location():
+            response = await page.goto(portals.immowelt_place_url(query), timeout=browser.PAGE_TIMEOUT_MS)
+            try:
+                browser.check_response(response)
+            except browser.NotFound:
+                return None  # no page for this place ("Darmstadt-Dieburg" answers 410)
+            return portals.immowelt_location(page.url, query)
+
+        place, looked_up = await _resolve_place(source, p, location, book=True)
+        address, request = portals.immowelt_search(place, p, number)
+        data = await browser.load_page(
+            page,
+            source,
+            address,
+            looked_up,
+            extract=_immowelt_list(request),
+            readable=lambda data, follow: data['total'] is not None,
+        )
+    return portals.immowelt_cards(data['rows']), data['total']
 
 
 async def _wg_gesucht(p, page=1):
@@ -456,7 +494,8 @@ PAGED = (
     'wg-gesucht',
     'ohne-makler',
     'immobilien-de',
-)  # the others list one page only (Immowelt's SEO page ignores ?page=)
+    'immowelt',
+)  # the others list everything on one page
 
 
 async def _immoscout_cards(p, page):
@@ -559,6 +598,21 @@ async def _browser_page(source, url, extract=EXTRACT_PAGE, readable=lambda data,
     return data['html']
 
 
+# Only the exposé's sections: a whole Immowelt page (about 700 kB) would crowd the page cache.
+IMMOWELT_EXPOSE = _extract_cards(', '.join(f'[data-testid="{name}"]' for name in portals.IMMOWELT_SECTIONS))
+
+
+async def _immowelt_detail(url):
+    try:
+        html = await _browser_page(
+            'immowelt', url, IMMOWELT_EXPOSE, lambda data, follow: 'data-testid="cdp-price"' in data['html']
+        )
+    except browser.Blocked as exc:
+        # A refused exposé skips only this listing; whether Immowelt blocks shows in its result list.
+        raise RuntimeError(str(exc)) from None
+    return read_detail('immowelt', portals.immowelt_detail, html)
+
+
 async def _immoscout_detail(url):
     data = await http.get_json('immoscout24', portals.immoscout_detail_url(url), {'User-Agent': portals.IMMOSCOUT_UA})
     return portals.immoscout_detail(data)
@@ -585,6 +639,7 @@ HTML_DETAILS = {
 DETAIL_PAGES = {
     'immoscout24': _immoscout_detail,
     'kleinanzeigen-wohnung': _kleinanzeigen_detail,
+    'immowelt': _immowelt_detail,
     'bauverein': _bauverein_detail,
 }
 
