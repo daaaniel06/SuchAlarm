@@ -1,13 +1,13 @@
-"""Immowelt, read in the browser: the result list as JSON, exposés as HTML."""
+"""Immowelt, fetched directly: the public SEO place page embeds offers in window["__UFRN_FETCHER__"]."""
 
+import json
 import logging
-import math
 import re
-from urllib.parse import quote, urlencode, urlsplit
+from typing import Any
+from urllib.parse import quote, urlsplit
 
 from ...core.browser import Unreadable
 from ..domain import (
-    Profile,
     area,
     available_from,
     clip,
@@ -17,17 +17,19 @@ from ..domain import (
     number,
     rooms,
 )
-from .common import complete, json_pieces, plain, warm_from_parts
+from .common import complete, json_pieces
 
 log = logging.getLogger('suchalarm')
 
-# The place's page is found once through its old address /suche/<place>/wohnungen/mieten, which redirects
-# to it; its last path part is Immowelt's place ID. The list itself comes from the search Immowelt's own
-# result page uses (sources._immowelt): newest first and already cut to the search's limits.
+# The old address /suche/<place>/wohnungen/mieten redirects (301) to the place's SEO page, which answers
+# HTTP 200 without DataDome and embeds up to 30 offers (relevance order, no pagination). Immowelt's
+# /classified-search, /serp-bff/search, /classifiedList/ and /expose/ endpoints are gated by DataDome.
 
 IMMOWELT = 'https://www.immowelt.de'
-IMMOWELT_PAGE_SIZE = 100  # offers per search request; the site's own page asks for 30
-IMMOWELT_BATCH = 30  # offers per request for their contents: the IDs go into the path, which 403s past about 1 kB
+PAGE_SIZE = 30  # offers embedded on the SEO place page
+
+_LZ_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/='
+_LZ_BASE = {char: index for index, char in enumerate(_LZ_ALPHABET)}
 
 
 def immowelt_place_url(query):
@@ -42,64 +44,131 @@ def immowelt_location(final_url, city):
     return path
 
 
-def immowelt_search(path, profile: Profile, page=1):
-    """(result page, search request) for the place's PATH and the result PAGE. The page shows the same
-    search on the site, so the request is sent from there. priceMax limits the cold rent, so the warm limit is a safe bound;
-    the limits are widened to whole numbers, the exact check stays local."""
-    place = path.rsplit('/', 1)[-1].upper()  # ".../darmstadt-64283/ad08de2508" -> "AD08DE2508"
-    limits = {
-        'priceMax': math.ceil(profile['max_rent']),
-        'spaceMin': math.floor(profile['min_area']),
-        'numberOfRoomsMin': math.floor(profile['min_rooms']),
-    }
-    limits = {name: value for name, value in limits.items() if value}
-    limits.update(_excluded(profile.get('exclusions', [])))
-    paging = {'page': page} if page > 1 else {}
-    address = f'{IMMOWELT}/classified-search?' + urlencode(
-        {
-            'distributionTypes': 'Rent',
-            'estateTypes': 'Apartment',
-            'locations': place,
-            **{name: ','.join(value) if isinstance(value, list) else value for name, value in limits.items()},
-            **paging,
-        }
-    )
-    request = {
-        'criteria': {
-            'distributionTypes': ['Rent'],
-            'estateTypes': ['Apartment'],
-            'location': {'placeIds': [place]},
-            **limits,
-        },
-        'paging': {'page': page, 'size': IMMOWELT_PAGE_SIZE, 'order': 'DateDesc'},
-    }
-    return address, request
+def _decompress_lz_base64(encoded: str) -> str:
+    """Decode LZ-String Base64 output as embedded by Immowelt's classified-serp-init-data."""
+    if not encoded:
+        return ''
+    try:
+        length = len(encoded)
+        data_val = _LZ_BASE[encoded[0]]
+        data_pos = 32
+        data_idx = 1
+
+        def read_bits(max_power: int) -> int:
+            nonlocal data_val, data_pos, data_idx
+            bits = 0
+            power = 1
+            while power != max_power:
+                resb = data_val & data_pos
+                data_pos >>= 1
+                if data_pos == 0:
+                    data_pos = 32
+                    data_val = _LZ_BASE[encoded[data_idx]]
+                    data_idx += 1
+                bits |= (1 if resb > 0 else 0) * power
+                power <<= 1
+            return bits
+
+        dictionary: list[str] = ['', '', '']
+        enlarge_in = 4
+        dict_size = 4
+        num_bits = 3
+
+        marker = read_bits(4)
+        if marker == 0:
+            char = chr(read_bits(256))
+        elif marker == 1:
+            char = chr(read_bits(65536))
+        elif marker == 2:
+            return ''
+        else:
+            raise Unreadable('Immowelt-Daten nicht lesbar (Antwort geändert).')
+
+        dictionary.append(char)
+        previous = char
+        result = [char]
+
+        while data_idx <= length:
+            code = read_bits(1 << num_bits)
+            if code == 0:
+                dictionary.append(chr(read_bits(256)))
+                code = dict_size
+                dict_size += 1
+                enlarge_in -= 1
+            elif code == 1:
+                dictionary.append(chr(read_bits(65536)))
+                code = dict_size
+                dict_size += 1
+                enlarge_in -= 1
+            elif code == 2:
+                return ''.join(result)
+
+            if enlarge_in == 0:
+                enlarge_in = 1 << num_bits
+                num_bits += 1
+
+            if code < len(dictionary):
+                entry = dictionary[code]
+            elif code == dict_size:
+                entry = previous + previous[0]
+            else:
+                raise Unreadable('Immowelt-Daten nicht lesbar (Antwort geändert).')
+
+            result.append(entry)
+            dictionary.append(previous + entry[0])
+            dict_size += 1
+            enlarge_in -= 1
+            previous = entry
+
+            if enlarge_in == 0:
+                enlarge_in = 1 << num_bits
+                num_bits += 1
+        return ''
+    except (KeyError, IndexError, ValueError) as exc:
+        raise Unreadable('Immowelt-Daten nicht lesbar (Antwort geändert).') from exc
 
 
-# The kinds of offer Immowelt knows (projectTypes); a search naming some leaves out the others.
-PROJECT_TYPES = (
-    'Flatsharing',
-    'Investment',
-    'Life_Annuity',
-    'New_Build',
-    'Projected',
-    'Resale',
-    'Short_Time_Rental',
-    'Stock',
-    'Swap_Apartment',
-)
-EXCLUDED_TYPES = {'Befristet': 'Short_Time_Rental', 'Tauschwohnung': 'Swap_Apartment', 'WG-Zimmer': 'Flatsharing'}
-
-
-def _excluded(exclusions):
-    """The search criteria that leave out the excluded traits (checked live on 31.10.2026)."""
-    criteria: dict[str, str | list[str]] = {}
-    if 'WBS' in exclusions:
-        criteria['certificateOfEligibilityNeeded'] = 'No'
-    unwanted = {EXCLUDED_TYPES[trait] for trait in exclusions if trait in EXCLUDED_TYPES}
-    if unwanted:
-        criteria['projectTypes'] = [kind for kind in PROJECT_TYPES if kind not in unwanted]
-    return criteria
+def immowelt_parse(html: str) -> tuple[list[dict[str, Any]], int | None]:
+    """(cards, total) extracted from Immowelt's SEO place page HTML."""
+    marker = re.search(r'window\["__UFRN_FETCHER__"\]\s*=\s*JSON\.parse\(', html)
+    if not marker:
+        raise Unreadable('Immowelt-Seite nicht lesbar (Layout geändert).')
+    try:
+        encoded_json, _ = json.JSONDecoder().raw_decode(html, marker.end())
+        if not isinstance(encoded_json, str):
+            raise Unreadable('Immowelt-Seite nicht lesbar (Layout geändert).')
+        fetcher = json.loads(encoded_json)
+    except (ValueError, TypeError) as exc:
+        raise Unreadable('Immowelt-Seite nicht lesbar (Layout geändert).') from exc
+    if not isinstance(fetcher, dict):
+        raise Unreadable('Immowelt-Seite nicht lesbar (Layout geändert).')
+    data = fetcher.get('data')
+    raw = data.get('classified-serp-init-data') if isinstance(data, dict) else None
+    if isinstance(raw, dict):
+        payload = raw
+    elif isinstance(raw, str):
+        text = raw if raw.lstrip().startswith('{') else _decompress_lz_base64(raw)
+        try:
+            payload = json.loads(text)
+        except ValueError as exc:
+            raise Unreadable('Immowelt-Daten nicht lesbar (Antwort geändert).') from exc
+    else:
+        raise Unreadable('Immowelt-Daten nicht lesbar (Antwort geändert).')
+    if not isinstance(payload, dict):
+        raise Unreadable('Immowelt-Daten nicht lesbar (Antwort geändert).')
+    props = payload.get('pageProps')
+    if not isinstance(props, dict):
+        raise Unreadable('Immowelt-Daten nicht lesbar (Antwort geändert).')
+    ids = props.get('classifieds')
+    offers_by_id = props.get('classifiedsData')
+    if not isinstance(ids, list) or not isinstance(offers_by_id, dict):
+        raise Unreadable('Immowelt-Angebote nicht lesbar (Antwort geändert).')
+    total_raw = props.get('totalCount')
+    total = total_raw if isinstance(total_raw, int) and not isinstance(total_raw, bool) else None
+    # Strictly follow classifieds order: for empty places classifieds is [] while classifiedsData
+    # still holds enlargedClassifieds from neighbouring towns.
+    offers = [offers_by_id[cid] for cid in ids if isinstance(cid, str) and cid in offers_by_id]
+    return immowelt_cards(offers), total
 
 
 def immowelt_cards(offers):
@@ -153,53 +222,4 @@ def _card(offer):
         'availableFrom': available_from(free),
         'text': clip(text),
         'imageSource': picture + '?w=480&h=360' if picture else None,
-    }
-
-
-# The parts of an exposé that sources reads in the browser, joined by line breaks in page order.
-IMMOWELT_SECTIONS = (
-    'cdp-hardfacts-keyfacts',
-    'cdp-price',
-    'cdp-main-description-expandable-text',
-    'cdp-additional-description-expandable-text',
-    'cdp-features',
-)
-
-
-def immowelt_detail(html):
-    """An exposé's sections (IMMOWELT_SECTIONS). Only a stated warm rent counts: "geschätzte Warmmiete"
-    is Immowelt's own guess. Without one, cold rent plus running and heating costs is the warm rent once
-    the heating costs are known (an amount, or included in the others)."""
-    html = re.sub(r'<svg.*?</svg>', ' ', html, flags=re.S)
-    sections = {
-        found.group(1): part
-        for part in re.split(r'\n(?=<\w+\b[^>]*\bdata-testid="cdp-)', html)
-        if (found := re.match(r'<\w+\b[^>]*\bdata-testid="([\w-]+)"', part))
-    }
-    if 'cdp-price' not in sections:
-        raise Unreadable('Immowelt-Angebot nicht lesbar (gelöscht oder Layout geändert).')
-    # "Warmmiete 770 € Kaltmiete 9,82 €/m² 540 € Nebenkosten 230 € Heizkosten in Nebenkosten enthalten"
-    costs = re.split(r'Zusätzliche Kosten|Kaution', plain(sections['cdp-price']))[0]
-
-    def cost(label):
-        found = re.search(rf'(?<!geschätzte ){label} (?:[\d.,]+ €/m² )?([\d.]+(?:,\d+)?) €', costs)
-        return number(found.group(1)) if found else None
-
-    warm, cold, running = cost('Warmmiete'), cost('Kaltmiete'), cost('Nebenkosten')
-    included = re.search(r'Heizkosten in (?:Nebenkosten|Warmmiete) enthalten', costs) is not None
-    if warm is None:
-        warm = warm_from_parts(cold, running, cost('Heizkosten'), included)
-    facts = plain(sections.get('cdp-hardfacts-keyfacts', ''))  # "2 Zimmer • 55 m² • Geschoss 1/2 • frei ab 01.12.2026"
-    size = re.search(r'([\d.,]+) m²', facts)
-    count = re.search(r'([\d.,]+) Zimmer', facts)
-    free = re.search(r'frei ab ([^•]+)', facts)
-    text = '\n'.join(plain(sections.get(name, '')) for name in IMMOWELT_SECTIONS[2:])
-    return {
-        'rent': money(warm),
-        'coldRent': money(cold),
-        'area': area(number(size.group(1)) if size else None),
-        'rooms': rooms(number(count.group(1)) if count else None),
-        'traits': detect_traits(text),
-        'availableFrom': available_from(free.group(1)) if free else None,
-        'text': clip(text),
     }

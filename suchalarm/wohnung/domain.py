@@ -358,14 +358,12 @@ PORTAL_LIMITS: dict[str, tuple[ProfileLimit, ...]] = {  # the search's limits ea
     'immoscout24': ALL_LIMITS,
     'kleinanzeigen-wohnung': ALL_LIMITS,
     'wg-gesucht': ALL_LIMITS,
-    'immowelt': ALL_LIMITS,
     'immobilien-de': ALL_LIMITS,
     'ohne-makler': ('max_rent', 'min_area'),
 }
 PORTAL_EXCLUSIONS = {  # the excluded traits each portal leaves out itself (checked live 31.10.2026)
     'immoscout24': ('WBS',),
     'wg-gesucht': ('Befristet', 'Tauschwohnung'),
-    'immowelt': ('WBS', 'Befristet', 'Tauschwohnung', 'WG-Zimmer'),
 }
 
 

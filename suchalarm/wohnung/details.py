@@ -44,7 +44,10 @@ async def detail_step(now=None):
             f'SELECT * FROM listing_details d WHERE {WORKABLE} AND d.next_at<=? ORDER BY d.created_at',
             (PENDING, now - DETAIL_WINDOW, now),
         ).fetchall()
-    job = next((row for row in rows if cadence.ready_at(row['source'], now=now) <= now), None)
+    job = next(
+        (row for row in rows if row['source'] in sources.DETAILS and cadence.ready_at(row['source'], now=now) <= now),
+        None,
+    )
     if job is None:
         return None
     try:
