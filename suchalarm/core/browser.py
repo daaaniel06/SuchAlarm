@@ -157,7 +157,7 @@ def route_guard(hosts, page):
 async def browser_page(hosts):
     """A fresh page in a freshly started stealth Firefox that may only navigate to HOSTS; closed afterwards.
     Headless runs on a private Xvfb (no Firefox headless mode, which anti-bots recognise)."""
-    async with InvisiblePlaywright(headless=True, locale='de-DE', timezone='Europe/Berlin') as browser:
+    async with InvisiblePlaywright(locale='de-DE', timezone='Europe/Berlin') as browser:
         assert isinstance(browser, Browser)  # without profile_dir it is a Browser, not a persistent context
         context = await browser.new_context(service_workers='block')
         try:
